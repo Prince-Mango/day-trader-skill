@@ -12,7 +12,7 @@ description: >-
   TSLA", "has it broken out", "did it break the opening range", "entry
   signal", "time my entry", "check my watchlist", or after /trader-scanner
   and /trader-news, before /trader-exit.
-argument-hint: "[TICKER] [--setup orb|level] [--interval 5m|1m]"
+argument-hint: "[TICKER] [--setup orb|level] [--interval 5m|1m] [--source yahoo|ninjatrader]"
 ---
 
 # trader-entry
@@ -107,6 +107,38 @@ Write a future with a slash or `=F`: `/MNQ` or `MNQ=F` (Yahoo's front month). A 
   stock close: their stop is not rounded to the tick, their risk is per share,
   not per contract, and their flat-by time is 15:55. Plan futures exits by hand
   for now.
+
+## Live futures from NinjaTrader 8
+
+Yahoo's `MNQ=F` is free but can lag. With NinjaTrader 8 running on the same
+PC, `--source ninjatrader` reads the bars from it instead: your own data
+connection, live.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/entry.py" check /MNQ --source ninjatrader
+python3 "${CLAUDE_SKILL_DIR}/entry.py" watch /MGC --source ninjatrader --until 13:00
+python3 "${CLAUDE_SKILL_DIR}/entry.py" check /MNQ --source ninjatrader --contract 03-27
+```
+
+- It talks to the **MCP Bridge (Read-Only)** NinjaScript add-on
+  (`Documents/NinjaTrader 8/bin/Custom/AddOns/McpBridgeReadOnly.cs`) on
+  `http://localhost:7890` (`NT_BRIDGE_URL` to change it). The bridge answers GET
+  only, on localhost only, and has no order endpoints. If it is not answering:
+  start NinjaTrader, connect your data feed, and check the add-on compiled
+  (NinjaScript Editor, F5).
+- The contract is the front month by CME's usual roll (index futures roll 8
+  days before the third-Friday expiry, gold on the 25th of the month before,
+  crude on the 15th). If your chart is on another contract, pass
+  `--contract MM-YY`. The output names the contract it used.
+- The bridge stamps bars at their close in NinjaTrader's time zone, which is
+  read as this PC's time zone. If you changed NinjaTrader's time zone
+  (Tools > Options > General), set it back to match the PC.
+- A bar counts once it is closed and NinjaTrader's last trade is past its
+  close (or a minute has gone by). The header says "no live quote" if the
+  instrument has no last trade: the data connection is down or not subscribed.
+- `"price_source": "ninjatrader"` in `trader/config.json` makes it the default.
+  Stocks always stay on Yahoo.
+- `trader/entry.json` records `"source": "ninjatrader"` and the contract.
 
 ## Steps
 

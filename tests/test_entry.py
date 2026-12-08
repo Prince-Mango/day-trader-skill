@@ -458,6 +458,109 @@ class Futures(unittest.TestCase):
         self.assertIn("use /MGC", " ".join(entry.describe(r)))
 
 
+class NinjaTrader(unittest.TestCase):
+    """The NinjaTrader 8 bridge is never called: _open_url is a fake serving SYNTHETIC bars
+    (not market data), and the bridge's local times are read as New York time."""
+
+    def setUp(self):
+        self._open, self._local = entry._open_url, entry.nt_local_to_ts
+        self.calls = []
+        entry.nt_local_to_ts = lambda s: entry.ts_of(entry.eastern_to_utc(DT.strptime(s, "%Y%m%d %H%M%S")))
+
+    def tearDown(self):
+        entry._open_url, entry.nt_local_to_ts = self._open, self._local
+
+    def serve(self, bars, quote_time="2026-12-08T15:16:05.0000000Z", last=21010.0):
+        def fake(url, timeout=20):
+            self.calls.append(url)
+            if "/api/bars/" in url:
+                return json.dumps({"success": True, "symbol": "MNQ 12-26", "interval": 5, "days": 1,
+                                   "timeZone": "local, bar close", "count": len(bars), "bars": bars})
+            return json.dumps({"symbol": "MNQ 12-26", "bid": last, "ask": last + 0.25, "last": last,
+                               "volume": 1, "time": quote_time})
+        entry._open_url = fake
+
+    @staticmethod
+    def session_bars():
+        # 5-minute bars stamped at their close, NinjaTrader style: 9:35 is the 9:30 bar.
+        # Range 9:30-9:45: high 21000. The 10:00 bar (stamped 10:05) closes at 21004.25, above it.
+        rows = [("20261208 091500", 20950, 20960, 20940, 20955, 900)]      # Globex, ignored
+        closes = [20990, 20995, 20985, 20992, 20998, 20999.75, 21004.25, 21010]
+        for i, c in enumerate(closes):
+            t = DT(2026, 12, 8, 9, 35) + datetime.timedelta(minutes=5 * i)
+            hi = 21000 if i < 3 else c + 1
+            rows.append((t.strftime("%Y%m%d %H%M%S"), c - 2, hi, c - 5, c, 1000 + i))
+        return [list(r) for r in rows]
+
+    def test_front_month(self):
+        d = datetime.date
+        self.assertEqual(entry.nt_front_month("MNQ", d(2026, 12, 8)), "MNQ 12-26")
+        self.assertEqual(entry.nt_front_month("MNQ", d(2026, 12, 10)), "MNQ 03-27")   # 8 days before Dec 18
+        self.assertEqual(entry.nt_front_month("ES", d(2027, 1, 4)), "ES 03-27")
+        self.assertEqual(entry.nt_front_month("MGC", d(2026, 12, 8)), "MGC 02-27")
+        self.assertEqual(entry.nt_front_month("GC", d(2026, 11, 20)), "GC 12-26")
+        self.assertEqual(entry.nt_front_month("MCL", d(2026, 12, 8)), "MCL 01-27")
+        self.assertEqual(entry.nt_front_month("MCL", d(2026, 12, 16)), "MCL 02-27")
+        self.assertEqual(entry.nt_contract("/MNQ", d(2026, 12, 8), "03-27"), "MNQ 03-27")
+        with self.assertRaises(entry.EntryError):
+            entry.nt_contract("TSLA", d(2026, 12, 8))
+        with self.assertRaises(entry.EntryError):
+            entry.nt_contract("/MNQ", d(2026, 12, 8), "March")
+
+    def test_triggered_from_bridge(self):
+        self.serve(self.session_bars())
+        ch = entry.get_chart_nt("/MNQ", "5m", datetime.date(2026, 12, 8), datetime.date(2026, 12, 8))
+        self.assertIn("/api/bars/MNQ%2012-26?interval=5&days=1", self.calls[0])
+        self.assertEqual((ch["symbol"], ch["contract"], ch["source"]), ("MNQ=F", "MNQ 12-26", "ninjatrader"))
+        self.assertEqual(entry.utc_of(ch["bars"][1]["t"]), entry.eastern_to_utc(DT(2026, 12, 8, 9, 30)))
+        res = entry.evaluate(ch, entry.eastern_to_utc(DT(2026, 12, 8, 10, 16)))
+        self.assertEqual(res["status"], "triggered")
+        self.assertEqual((res["trigger"]["time"], res["trigger"]["price"]), ("10:05 AM", 21004.25))
+        self.assertEqual(res["opening_range"]["high"], 21000)
+        self.assertEqual(res["trigger"]["ticks_over"], 17)
+        head = entry.describe(res)[0]
+        self.assertIn("MNQ 12-26", head)
+        self.assertIn("NinjaTrader 8, live", head)
+        doc = entry.entry_doc(res, entry.eastern_to_utc(DT(2026, 12, 8, 10, 16)))
+        self.assertEqual((doc["source"], doc["contract"]), ("ninjatrader", "MNQ 12-26"))
+
+    def test_forming_bar_does_not_count(self):
+        self.serve(self.session_bars(), quote_time="2026-12-08T15:03:30.0000000Z")
+        ch = entry.get_chart_nt("/MNQ", "5m", datetime.date(2026, 12, 8), datetime.date(2026, 12, 8))
+        res = entry.evaluate(ch, entry.eastern_to_utc(DT(2026, 12, 8, 10, 3, 30)))
+        self.assertEqual(res["status"], "waiting")
+        self.assertEqual(res["forming"]["bar_start"], "10:00")
+
+    def test_no_live_quote(self):
+        self.serve(self.session_bars(), quote_time="", last=0)
+        ch = entry.get_chart_nt("/MNQ", "5m", datetime.date(2026, 12, 8), datetime.date(2026, 12, 8))
+        self.assertIsNone(ch["data_time"])
+        res = entry.evaluate(ch, entry.eastern_to_utc(DT(2026, 12, 8, 10, 16)))
+        self.assertIn("no live quote", entry.describe(res)[0])
+
+    def test_bridge_down(self):
+        def down(url, timeout=20):
+            raise urllib.error.URLError("connection refused")
+        entry._open_url = down
+        with self.assertRaises(entry.EntryError) as cm:
+            entry.get_chart_nt("/MNQ", "5m", datetime.date(2026, 12, 8), datetime.date(2026, 12, 8))
+        self.assertIn("MCP Bridge (Read-Only)", str(cm.exception))
+
+    def test_bridge_error_and_cli(self):
+        def err(url, timeout=20):
+            return json.dumps({"success": False, "error": "Instrument not found: MNQ 13-26"})
+        entry._open_url = err
+        out, errs = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(errs):
+            code = entry.main(["check", "/MNQ", "--source", "ninjatrader", "--now", "2026-12-08 10:16",
+                               "--config", "nope.json"])
+        self.assertEqual(code, 1)
+        self.assertIn("NinjaTrader: Instrument not found", errs.getvalue())
+        with redirect_stdout(out), redirect_stderr(errs):
+            code = entry.main(["check", "TSLA", "--source", "ninjatrader", "--config", "nope.json"])
+        self.assertIn("is for futures", errs.getvalue())
+
+
 class Watch(unittest.TestCase):
     OPTS = {"setup": "orb", "or_minutes": 15, "interval": "5m", "level": None, "min_volume_x": None, "cfg": None}
 
