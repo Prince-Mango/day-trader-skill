@@ -79,6 +79,35 @@ day bar by bar without waiting.
   triggered, extended, expired, or no data. Before 9:30: not open yet. Before 9:45: the
   range is still forming. Weekends and NYSE holidays: the market is closed.
 
+## Futures (MNQ, MGC and friends)
+
+Write a future with a slash or `=F`: `/MNQ` or `MNQ=F` (Yahoo's front month). A bare
+`MGC` is Vanguard's ETF and a bare `ES` or `CL` is a stock, so those stay stocks
+(the output says how to ask for the future).
+
+| root | product | day session (New York) | tick | $ a point |
+| --- | --- | --- | --- | --- |
+| MNQ / NQ | Nasdaq-100 | 9:30-16:00 | 0.25 | 2 / 20 |
+| MES / ES | S&P 500 | 9:30-16:00 | 0.25 | 5 / 50 |
+| M2K / RTY | Russell 2000 | 9:30-16:00 | 0.10 | 5 / 50 |
+| MYM / YM | Dow | 9:30-16:00 | 1 | 0.5 / 5 |
+| MGC / GC | Gold | 8:20-13:30 | 0.10 | 10 / 100 |
+| MCL / CL | Crude oil | 9:00-14:30 | 0.01 | 100 / 1000 |
+
+- The opening range starts at that product's day-session open, so gold's is
+  8:20-8:35. Overnight Globex bars are ignored.
+- The entry window is the range's end to 30 minutes before the session close.
+  A stock config's 9:45 / 15:30 does not apply to futures.
+- A trigger also says how many ticks it closed over the level and what that is
+  in dollars per contract.
+- Holidays follow the NYSE list; CME often runs a shortened session on those
+  days instead. Check cmegroup.com.
+- **Only this skill knows futures.** `/trader-exit`, `/trader-budget`,
+  `/trader-risk` and `/trader-broker` still think in shares, cents and the
+  stock close: their stop is not rounded to the tick, their risk is per share,
+  not per contract, and their flat-by time is 15:55. Plan futures exits by hand
+  for now.
+
 ## Steps
 
 1. Get the symbol from the user, or run `entry.py watchlist` after

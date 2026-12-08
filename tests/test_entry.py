@@ -4,6 +4,8 @@ TSLA-2026-10-19-5m.json  TSLA's Oct 19 2026 five-minute bars, cut from the reel'
                          TSLA-60d5m.json (Yahoo chart JSON v8, fetched 10:49:45 ET).
                          It ends with the in-progress 10:45 bar and Yahoo's live tick
                          at 10:49:45. meta trimmed to one day, like a range=1d answer.
+MGC-2026-12-08-5m.json   Micro Gold front month (MGC=F), Dec 8 2026 five-minute bars from
+                         midnight New York, Yahoo chart JSON v8 range=1d (fetched 13:50 ET).
 DEMO-1m-synthetic.json   SYNTHETIC one-minute bars (not market data): a wick above the
                          range high, a close AT the high, a null bar, a live tick.
 """
@@ -27,6 +29,7 @@ entry = load("trader-entry", "entry")
 EDIR = os.path.join(FIX, "trader-entry")
 TSLA = os.path.join(EDIR, "TSLA-2026-10-19-5m.json")
 DEMO = os.path.join(EDIR, "DEMO-1m-synthetic.json")
+MGC = os.path.join(EDIR, "MGC-2026-12-08-5m.json")
 OPEN_TS = 1792416600       # 2026-10-19 09:30 EDT
 DT = datetime.datetime
 
@@ -416,6 +419,43 @@ def live_provider(d, lag_until=None, calls=None):
             bars.append({"t": data_ts, "o": 363.0, "h": 363.0, "l": 363.0, "c": 363.0, "v": 0})
         return {"symbol": "TSLA", "meta": {}, "bars": bars, "prev_close": 354.72, "data_time": data_ts}
     return provider
+
+
+class Futures(unittest.TestCase):
+    def mgc(self, text, **kw):
+        return entry.evaluate(chart(doc(MGC), "/MGC"), ny(text), **kw)
+
+    def test_symbols_need_the_slash_or_equals_f(self):
+        for s in ("/MNQ", "MNQ=F", "mnq=f", "/MGC"):
+            self.assertIsNotNone(entry.future(s), s)
+        for s in ("MNQ", "MGC", "ES", "CL", "/XYZ", "TSLA"):      # bare MGC is an ETF, ES and CL are stocks
+            self.assertIsNone(entry.future(s), s)
+        self.assertEqual(entry.yahoo_symbol("/MGC"), "MGC=F")
+        self.assertEqual(entry.yahoo_symbol("BRK.B"), "BRK-B")
+
+    def test_gold_range_is_anchored_to_its_820_open(self):
+        r = self.mgc("2026-12-08 08:55")
+        self.assertEqual((r["opening_range"]["high"], r["opening_range"]["low"]), (3794.2, 3781.3))
+        t = r["trigger"]
+        self.assertEqual((t["time"], t["price"], t["ticks_over"], t["usd_over"]), ("8:55 AM", 3796.5, 23, 23.0))
+        self.assertEqual((r["no_entries_before"], r["no_entries_after"]), ("08:35", "13:00"))
+        text = " ".join(entry.describe(r))
+        self.assertIn("Micro Gold", text)
+        self.assertIn("23 ticks over the level, $23.00 per contract", text)
+        self.assertEqual(self.mgc("2026-12-08 08:00")["phase"], "pre-open")
+        self.assertEqual(self.mgc("2026-12-08 08:30")["phase"], "forming")
+
+    def test_a_stock_config_does_not_move_the_futures_window(self):
+        cfg = dict(entry.DEFAULTS)                                 # 09:45 / 15:30, a stock day
+        r = self.mgc("2026-12-08 08:55", cfg=cfg)
+        self.assertEqual(r["status"], "triggered")
+
+    def test_a_bare_root_is_the_stock_and_says_so(self):
+        d = doc()
+        d["chart"]["result"][0]["meta"]["symbol"] = "MGC"
+        r = entry.evaluate(chart(d, "MGC"), ny("2026-10-19 10:15"))
+        self.assertNotIn("future", r)
+        self.assertIn("use /MGC", " ".join(entry.describe(r)))
 
 
 class Watch(unittest.TestCase):
