@@ -418,7 +418,7 @@ def get_chart(sym, interval, day=None, offline=None, today=None):
 
 NT_URL = os.environ.get("NT_BRIDGE_URL", "http://localhost:7890")
 NT_QUARTERLY = ("MNQ", "NQ", "MES", "ES", "M2K", "RTY", "MYM", "YM")
-NT_GOLD_MONTHS = (2, 4, 6, 8, 10, 12)
+NT_GOLD_MONTHS = (2, 4, 6, 8, 12)   # NinjaTrader lists no October gold contract
 
 
 def _third_friday(year, month):
@@ -435,7 +435,7 @@ def nt_front_month(root, today):
     """NinjaTrader's contract name for the front month, like 'MNQ 12-26'.
     shortcut: CME's usual roll dates, not NinjaTrader's own rollover table:
       equity index  quarterly (Mar Jun Sep Dec), rolls 8 days before the 3rd-Friday expiry (a Thursday)
-      gold          Feb Apr Jun Aug Oct Dec, rolls on the 25th of the month before
+      gold          Feb Apr Jun Aug Dec (NinjaTrader skips Oct), rolls on the 25th of the month before
       crude         every month, the next month until the 15th, then the one after
     Pass --contract MM-YY when your chart uses another one."""
     y, m = today.year, today.month

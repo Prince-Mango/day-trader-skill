@@ -499,6 +499,7 @@ class NinjaTrader(unittest.TestCase):
         self.assertEqual(entry.nt_front_month("ES", d(2027, 1, 4)), "ES 03-27")
         self.assertEqual(entry.nt_front_month("MGC", d(2026, 12, 8)), "MGC 02-27")
         self.assertEqual(entry.nt_front_month("GC", d(2026, 11, 20)), "GC 12-26")
+        self.assertEqual(entry.nt_front_month("MGC", d(2026, 10, 1)), "MGC 12-26")   # no Oct in NT
         self.assertEqual(entry.nt_front_month("MCL", d(2026, 12, 8)), "MCL 01-27")
         self.assertEqual(entry.nt_front_month("MCL", d(2026, 12, 16)), "MCL 02-27")
         self.assertEqual(entry.nt_contract("/MNQ", d(2026, 12, 8), "03-27"), "MNQ 03-27")

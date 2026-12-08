@@ -127,7 +127,7 @@ python3 "${CLAUDE_SKILL_DIR}/entry.py" check /MNQ --source ninjatrader --contrac
   start NinjaTrader, connect your data feed, and check the add-on compiled
   (NinjaScript Editor, F5).
 - The contract is the front month by CME's usual roll (index futures roll 8
-  days before the third-Friday expiry, gold on the 25th of the month before,
+  days before the third-Friday expiry, gold (Feb, Apr, Jun, Aug, Dec) on the 25th of the month before,
   crude on the 15th). If your chart is on another contract, pass
   `--contract MM-YY`. The output names the contract it used.
 - The bridge stamps bars at their close in NinjaTrader's time zone, which is
