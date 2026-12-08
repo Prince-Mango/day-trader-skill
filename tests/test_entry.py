@@ -4,6 +4,8 @@ TSLA-2026-10-19-5m.json  TSLA's Oct 19 2026 five-minute bars, cut from the reel'
                          TSLA-60d5m.json (Yahoo chart JSON v8, fetched 10:49:45 ET).
                          It ends with the in-progress 10:45 bar and Yahoo's live tick
                          at 10:49:45. meta trimmed to one day, like a range=1d answer.
+MGC-2026-12-08-5m.json   Micro Gold front month (MGC=F), Dec 8 2026 five-minute bars from
+                         midnight New York, Yahoo chart JSON v8 range=1d (fetched 13:50 ET).
 DEMO-1m-synthetic.json   SYNTHETIC one-minute bars (not market data): a wick above the
                          range high, a close AT the high, a null bar, a live tick.
 """
@@ -27,6 +29,7 @@ entry = load("trader-entry", "entry")
 EDIR = os.path.join(FIX, "trader-entry")
 TSLA = os.path.join(EDIR, "TSLA-2026-10-19-5m.json")
 DEMO = os.path.join(EDIR, "DEMO-1m-synthetic.json")
+MGC = os.path.join(EDIR, "MGC-2026-12-08-5m.json")
 OPEN_TS = 1792416600       # 2026-10-19 09:30 EDT
 DT = datetime.datetime
 
@@ -164,6 +167,26 @@ class Rules(unittest.TestCase):
         self.assertEqual((r["trigger"]["time"], r["trigger"]["bar_index"]), ("9:45 AM", 2))
         with self.assertRaises(entry.EntryError):
             at("2026-10-19 10:30", setup="level")
+
+    def test_max_chase_marks_a_stretched_trigger_extended(self):
+        # the reel's trigger closes +0.55% over the range high
+        self.assertEqual(at("2026-10-19 10:15")["status"], "triggered")           # off by default
+        self.assertEqual(at("2026-10-19 10:15", max_chase=1)["status"], "triggered")
+        r = at("2026-10-19 10:15", max_chase=0.5)
+        self.assertEqual(r["status"], "extended")
+        self.assertEqual(r["trigger"]["price"], 364.18)
+        self.assertIn("past your --max-chase 0.50%", r["reason"])
+        text = " ".join(entry.describe(r))
+        self.assertIn("EXTENDED", text)
+        self.assertNotIn("moment to get in", text)
+
+    def test_a_level_under_the_open_is_flagged_gapped_over(self):
+        r = at("2026-10-19 10:30", setup="level", level=350)
+        self.assertGreater(r["gapped_over"], 350)
+        self.assertEqual(r["status"], "triggered")                              # a warning, not a block
+        self.assertIn("GAPPED OVER", " ".join(entry.describe(r)))
+        self.assertNotIn("gapped_over", at("2026-10-19 10:30", setup="level", level=365.5))
+        self.assertNotIn("gapped_over", at("2026-10-19 10:30"))                  # orb: the level is the range high
 
     def test_no_breakout_waits_then_expires_at_the_cutoff(self):
         d = no_breakout()
@@ -398,6 +421,146 @@ def live_provider(d, lag_until=None, calls=None):
     return provider
 
 
+class Futures(unittest.TestCase):
+    def mgc(self, text, **kw):
+        return entry.evaluate(chart(doc(MGC), "/MGC"), ny(text), **kw)
+
+    def test_symbols_need_the_slash_or_equals_f(self):
+        for s in ("/MNQ", "MNQ=F", "mnq=f", "/MGC"):
+            self.assertIsNotNone(entry.future(s), s)
+        for s in ("MNQ", "MGC", "ES", "CL", "/XYZ", "TSLA"):      # bare MGC is an ETF, ES and CL are stocks
+            self.assertIsNone(entry.future(s), s)
+        self.assertEqual(entry.yahoo_symbol("/MGC"), "MGC=F")
+        self.assertEqual(entry.yahoo_symbol("BRK.B"), "BRK-B")
+
+    def test_gold_range_is_anchored_to_its_820_open(self):
+        r = self.mgc("2026-12-08 08:55")
+        self.assertEqual((r["opening_range"]["high"], r["opening_range"]["low"]), (3794.2, 3781.3))
+        t = r["trigger"]
+        self.assertEqual((t["time"], t["price"], t["ticks_over"], t["usd_over"]), ("8:55 AM", 3796.5, 23, 23.0))
+        self.assertEqual((r["no_entries_before"], r["no_entries_after"]), ("08:35", "13:00"))
+        text = " ".join(entry.describe(r))
+        self.assertIn("Micro Gold", text)
+        self.assertIn("23 ticks over the level, $23.00 per contract", text)
+        self.assertEqual(self.mgc("2026-12-08 08:00")["phase"], "pre-open")
+        self.assertEqual(self.mgc("2026-12-08 08:30")["phase"], "forming")
+
+    def test_a_stock_config_does_not_move_the_futures_window(self):
+        cfg = dict(entry.DEFAULTS)                                 # 09:45 / 15:30, a stock day
+        r = self.mgc("2026-12-08 08:55", cfg=cfg)
+        self.assertEqual(r["status"], "triggered")
+
+    def test_a_bare_root_is_the_stock_and_says_so(self):
+        d = doc()
+        d["chart"]["result"][0]["meta"]["symbol"] = "MGC"
+        r = entry.evaluate(chart(d, "MGC"), ny("2026-10-19 10:15"))
+        self.assertNotIn("future", r)
+        self.assertIn("use /MGC", " ".join(entry.describe(r)))
+
+
+class NinjaTrader(unittest.TestCase):
+    """The NinjaTrader 8 bridge is never called: _open_url is a fake serving SYNTHETIC bars
+    (not market data), and the bridge's local times are read as New York time."""
+
+    def setUp(self):
+        self._open, self._local = entry._open_url, entry.nt_local_to_ts
+        self.calls = []
+        entry.nt_local_to_ts = lambda s: entry.ts_of(entry.eastern_to_utc(DT.strptime(s, "%Y%m%d %H%M%S")))
+
+    def tearDown(self):
+        entry._open_url, entry.nt_local_to_ts = self._open, self._local
+
+    def serve(self, bars, quote_time="2026-12-08T15:16:05.0000000Z", last=21010.0):
+        def fake(url, timeout=20):
+            self.calls.append(url)
+            if "/api/bars/" in url:
+                return json.dumps({"success": True, "symbol": "MNQ 12-26", "interval": 5, "days": 1,
+                                   "timeZone": "local, bar close", "count": len(bars), "bars": bars})
+            return json.dumps({"symbol": "MNQ 12-26", "bid": last, "ask": last + 0.25, "last": last,
+                               "volume": 1, "time": quote_time})
+        entry._open_url = fake
+
+    @staticmethod
+    def session_bars():
+        # 5-minute bars stamped at their close, NinjaTrader style: 9:35 is the 9:30 bar.
+        # Range 9:30-9:45: high 21000. The 10:00 bar (stamped 10:05) closes at 21004.25, above it.
+        rows = [("20261208 091500", 20950, 20960, 20940, 20955, 900)]      # Globex, ignored
+        closes = [20990, 20995, 20985, 20992, 20998, 20999.75, 21004.25, 21010]
+        for i, c in enumerate(closes):
+            t = DT(2026, 12, 8, 9, 35) + datetime.timedelta(minutes=5 * i)
+            hi = 21000 if i < 3 else c + 1
+            rows.append((t.strftime("%Y%m%d %H%M%S"), c - 2, hi, c - 5, c, 1000 + i))
+        return [list(r) for r in rows]
+
+    def test_front_month(self):
+        d = datetime.date
+        self.assertEqual(entry.nt_front_month("MNQ", d(2026, 12, 8)), "MNQ 12-26")
+        self.assertEqual(entry.nt_front_month("MNQ", d(2026, 12, 10)), "MNQ 03-27")   # 8 days before Dec 18
+        self.assertEqual(entry.nt_front_month("ES", d(2027, 1, 4)), "ES 03-27")
+        self.assertEqual(entry.nt_front_month("MGC", d(2026, 12, 8)), "MGC 02-27")
+        self.assertEqual(entry.nt_front_month("GC", d(2026, 11, 20)), "GC 12-26")
+        self.assertEqual(entry.nt_front_month("MCL", d(2026, 12, 8)), "MCL 01-27")
+        self.assertEqual(entry.nt_front_month("MCL", d(2026, 12, 16)), "MCL 02-27")
+        self.assertEqual(entry.nt_contract("/MNQ", d(2026, 12, 8), "03-27"), "MNQ 03-27")
+        with self.assertRaises(entry.EntryError):
+            entry.nt_contract("TSLA", d(2026, 12, 8))
+        with self.assertRaises(entry.EntryError):
+            entry.nt_contract("/MNQ", d(2026, 12, 8), "March")
+
+    def test_triggered_from_bridge(self):
+        self.serve(self.session_bars())
+        ch = entry.get_chart_nt("/MNQ", "5m", datetime.date(2026, 12, 8), datetime.date(2026, 12, 8))
+        self.assertIn("/api/bars/MNQ%2012-26?interval=5&days=1", self.calls[0])
+        self.assertEqual((ch["symbol"], ch["contract"], ch["source"]), ("MNQ=F", "MNQ 12-26", "ninjatrader"))
+        self.assertEqual(entry.utc_of(ch["bars"][1]["t"]), entry.eastern_to_utc(DT(2026, 12, 8, 9, 30)))
+        res = entry.evaluate(ch, entry.eastern_to_utc(DT(2026, 12, 8, 10, 16)))
+        self.assertEqual(res["status"], "triggered")
+        self.assertEqual((res["trigger"]["time"], res["trigger"]["price"]), ("10:05 AM", 21004.25))
+        self.assertEqual(res["opening_range"]["high"], 21000)
+        self.assertEqual(res["trigger"]["ticks_over"], 17)
+        head = entry.describe(res)[0]
+        self.assertIn("MNQ 12-26", head)
+        self.assertIn("NinjaTrader 8, live", head)
+        doc = entry.entry_doc(res, entry.eastern_to_utc(DT(2026, 12, 8, 10, 16)))
+        self.assertEqual((doc["source"], doc["contract"]), ("ninjatrader", "MNQ 12-26"))
+
+    def test_forming_bar_does_not_count(self):
+        self.serve(self.session_bars(), quote_time="2026-12-08T15:03:30.0000000Z")
+        ch = entry.get_chart_nt("/MNQ", "5m", datetime.date(2026, 12, 8), datetime.date(2026, 12, 8))
+        res = entry.evaluate(ch, entry.eastern_to_utc(DT(2026, 12, 8, 10, 3, 30)))
+        self.assertEqual(res["status"], "waiting")
+        self.assertEqual(res["forming"]["bar_start"], "10:00")
+
+    def test_no_live_quote(self):
+        self.serve(self.session_bars(), quote_time="", last=0)
+        ch = entry.get_chart_nt("/MNQ", "5m", datetime.date(2026, 12, 8), datetime.date(2026, 12, 8))
+        self.assertIsNone(ch["data_time"])
+        res = entry.evaluate(ch, entry.eastern_to_utc(DT(2026, 12, 8, 10, 16)))
+        self.assertIn("no live quote", entry.describe(res)[0])
+
+    def test_bridge_down(self):
+        def down(url, timeout=20):
+            raise urllib.error.URLError("connection refused")
+        entry._open_url = down
+        with self.assertRaises(entry.EntryError) as cm:
+            entry.get_chart_nt("/MNQ", "5m", datetime.date(2026, 12, 8), datetime.date(2026, 12, 8))
+        self.assertIn("MCP Bridge (Read-Only)", str(cm.exception))
+
+    def test_bridge_error_and_cli(self):
+        def err(url, timeout=20):
+            return json.dumps({"success": False, "error": "Instrument not found: MNQ 13-26"})
+        entry._open_url = err
+        out, errs = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(errs):
+            code = entry.main(["check", "/MNQ", "--source", "ninjatrader", "--now", "2026-12-08 10:16",
+                               "--config", "nope.json"])
+        self.assertEqual(code, 1)
+        self.assertIn("NinjaTrader: Instrument not found", errs.getvalue())
+        with redirect_stdout(out), redirect_stderr(errs):
+            code = entry.main(["check", "TSLA", "--source", "ninjatrader", "--config", "nope.json"])
+        self.assertIn("is for futures", errs.getvalue())
+
+
 class Watch(unittest.TestCase):
     OPTS = {"setup": "orb", "or_minutes": 15, "interval": "5m", "level": None, "min_volume_x": None, "cfg": None}
 
@@ -561,6 +724,21 @@ class Cli(unittest.TestCase):
                              "--out", "x.json"])
         self.assertEqual(code, 1)
         self.assertFalse(os.path.exists("x.json"))
+
+    def test_max_chase_on_the_command_line(self):
+        code, text, _ = run(["check", "TSLA", "--offline", TSLA, "--now", "2026-10-19 10:15", "--max-chase", "0.5",
+                             "--write"])
+        self.assertEqual(code, 1)
+        self.assertIn("EXTENDED", text)
+        with open(os.path.join("trader", "entry.json")) as fh:
+            self.assertEqual(json.load(fh)["status"], "extended")                # /trader-exit refuses it
+        code, text, _ = run(["watch", "TSLA", "--offline", TSLA, "--now", "2026-10-19 09:50", "--max-chase", "0.5",
+                             "--out", "x.json"])
+        self.assertEqual(code, 1)
+        self.assertIn("10:10 bar  closed $364.18  EXTENDED", text)
+        self.assertFalse(os.path.exists("x.json"))
+        code, _, err = run(["check", "TSLA", "--offline", TSLA, "--max-chase", "-1"])
+        self.assertIn("--max-chase is a percent", err)
 
     def test_watchlist(self):
         os.mkdir("charts")

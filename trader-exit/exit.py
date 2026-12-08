@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exit Planner for trader-exit: sets the stop and the target BEFORE you
-enter, so you know when to get out. Standard library only. Long side only.
-It never places an order.
+enter, so you know when to get out. Standard library only. Longs and shorts,
+stocks and futures (/MNQ, /MGC ...). It never places an order.
 
     python3 exit.py plan                                    # from trader/entry.json: or-mid stop, 2R target
     python3 exit.py plan --stop or-mid --target 1R --write  # the reel: stop 358.32, target 370.04
@@ -10,24 +10,29 @@ It never places an order.
     python3 exit.py plan --symbol NVDA --entry 190.25 --setup level --stop pct:1
     python3 exit.py show                                    # the current trader/plan.json
 
-Stops (a long's stop rounds DOWN to the cent, away from the entry):
+Stops (a long's stop rounds DOWN to the tick, a short's UP: away from the entry.
+A stock's tick is a cent, MNQ's 0.25, gold's 0.10):
   or-mid     the opening-range midpoint (the default for an orb entry)
-  or-low     the opening-range low
+  or-low     the opening-range low (longs)
+  or-high    the opening-range high (shorts)
   price:X    your price
-  pct:X      X percent under the entry
+  pct:X      X percent under the entry (over it, for a short)
   atr:K      K times the 14-bar ATR under the entry, on the session's bars up
              to the entry bar (--offline FILE or Yahoo). With fewer than 14
              bars by then it averages all of them and says so.
   A level setup has no opening-range default: give a stop.
 
 Targets (round half up to the cent):
-  2R (default), 1R, 1.5R ...   entry + R x risk, where risk = entry - stop
+  2R (default), 1R, 1.5R ...   R x risk past the entry, where risk is the stop's distance
   price:X                      your price
 
-Refused, with the reason: a stop at or above the entry, a target at or below
-it, a risk under 0.05% of the price (too tight to survive the spread), an
-entry.json that has not triggered (unless you give --entry), a short (v2
-plans longs only).
+Refused, with the reason: a stop on the wrong side of the entry, a target on
+the wrong side, a risk under 0.05% of the price (too tight to survive the
+spread), an entry.json that has not triggered (unless you give --entry).
+
+--side sell (or short) plans a short. Futures (/MNQ, MNQ=F, ...): prices round
+to the tick, the risk shows in points, ticks and dollars a contract, and the
+flat-by is 5 minutes before that product's close (gold 13:25).
 
 flat_by (default 15:55, or "flat_by" in trader/config.json): out by then, win
 or lose. On a 1:00 p.m. early close it moves up with the close (12:55).
@@ -48,7 +53,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 
 UA = "Mozilla/5.0 (compatible; day-trader-skill/2.0; +https://github.com/Jakeschincariol/day-trader-skill)"
 BACKOFF = 5.0
@@ -184,11 +189,42 @@ def ampm(t):
     return "%d:%02d %s" % (h, t.minute, "AM" if t.hour < 12 else "PM")
 
 
-def session(d):
-    """(open_time, close_time) in New York time, or None if closed all day."""
+# Futures, the same table as trader-entry's: root: (name, day-session open, close, tick, $ a point)
+T = datetime.time
+FUTURES = {
+    "MNQ": ("Micro Nasdaq-100", T(9, 30), T(16, 0), "0.25", 2),
+    "NQ": ("E-mini Nasdaq-100", T(9, 30), T(16, 0), "0.25", 20),
+    "MES": ("Micro S&P 500", T(9, 30), T(16, 0), "0.25", 5),
+    "ES": ("E-mini S&P 500", T(9, 30), T(16, 0), "0.25", 50),
+    "M2K": ("Micro Russell 2000", T(9, 30), T(16, 0), "0.10", 5),
+    "RTY": ("E-mini Russell 2000", T(9, 30), T(16, 0), "0.10", 50),
+    "MYM": ("Micro Dow", T(9, 30), T(16, 0), "1", "0.5"),
+    "YM": ("E-mini Dow", T(9, 30), T(16, 0), "1", 5),
+    "MGC": ("Micro Gold", T(8, 20), T(13, 30), "0.10", 10),
+    "GC": ("Gold", T(8, 20), T(13, 30), "0.10", 100),
+    "MCL": ("Micro Crude Oil", T(9, 0), T(14, 30), "0.01", 100),
+    "CL": ("Crude Oil", T(9, 0), T(14, 30), "0.01", 1000),
+}
+
+
+def future(sym):
+    """The spec for /MNQ or MNQ=F, else None. A bare MGC, ES or CL is a stock or ETF ticker."""
+    m = re.match(r"^/([A-Z0-9]+)$|^([A-Z0-9]+)=F$", (sym or "").upper())
+    root = m and (m.group(1) or m.group(2))
+    if root in FUTURES:
+        name, o, c, tick, ppt = FUTURES[root]
+        return {"root": root, "symbol": root + "=F", "name": name, "open": o, "close": c,
+                "tick": Decimal(tick), "point_value": Decimal(str(ppt))}
+    return None
+
+
+def session(d, spec=None):
+    """(open_time, close_time) in New York time, or None if closed all day.
+    shortcut: futures use the NYSE holiday list; CME often runs a shortened session instead."""
     if d.weekday() >= 5 or d.isoformat() in NYSE_HOLIDAYS:
         return None
-    return OPEN, (EARLY if d.isoformat() in NYSE_EARLY_CLOSE else CLOSE)
+    c = spec["close"] if spec else CLOSE
+    return (spec["open"] if spec else OPEN), (min(c, EARLY) if d.isoformat() in NYSE_EARLY_CLOSE else c)
 
 
 # ---------------------------------------------------------------- money math (Decimal, to the cent)
@@ -210,6 +246,11 @@ def cents(x):
 def floor_cents(x):
     """A long's stop: round down, away from the entry."""
     return D(x).quantize(CENT, rounding=ROUND_FLOOR)
+
+
+def to_tick(x, tick=CENT, rounding=ROUND_HALF_UP):
+    """Round to a whole number of ticks (a cent for stocks, 0.25 for MNQ, 0.10 for gold)."""
+    return ((D(x) / tick).quantize(Decimal(1), rounding=rounding) * tick).quantize(CENT)
 
 
 def money(x):
@@ -237,9 +278,11 @@ def parse_stop(text):
         return "or_mid", None
     if t in ("or-low", "or_low", "low"):
         return "or_low", None
+    if t in ("or-high", "or_high", "high"):
+        return "or_high", None
     m = re.match(r"^(price|pct|atr):\s*\$?([0-9][0-9,]*\.?[0-9]*)$", t)
     if not m:
-        raise PlanError("--stop is or-mid, or-low, price:X, pct:X or atr:K (got %r)" % text)
+        raise PlanError("--stop is or-mid, or-low, or-high, price:X, pct:X or atr:K (got %r)" % text)
     kind, val = m.group(1), D(m.group(2), "--stop")
     if val <= 0:
         raise PlanError("--stop %s needs a number above 0" % kind)
@@ -268,13 +311,17 @@ def r_label(r):
 
 
 def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=None, or_low=None,
-            atr=None, atr_bars=None):
-    """The stop, the target and the risk, in exact cents. Raises PlanError with the reason."""
-    e = cents(entry)
+            atr=None, atr_bars=None, side="buy", tick=CENT):
+    """The stop, the target and the risk, in exact ticks. Raises PlanError with the reason.
+    A long's stop goes under the entry and rounds down; a short's goes over and rounds up."""
+    short = side == "sell"
+    sgn = -1 if short else 1                  # the stop sits at entry - sgn x distance
+    under = "over" if short else "under"
+    e = to_tick(entry, tick)
     if e <= 0:
         raise PlanError("the entry price must be above $0")
     detail = ""
-    if stop_rule in ("or_mid", "or_low"):
+    if stop_rule in ("or_mid", "or_low", "or_high"):
         if or_high is None or or_low is None:
             raise PlanError("an %s stop needs the opening range (--or-high and --or-low)" % stop_rule.replace("_", "-"))
         oh, ol = cents(or_high), cents(or_low)
@@ -284,48 +331,53 @@ def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=Non
             raw = (oh + ol) / 2
             label = "opening-range midpoint"
             detail = "(%s + %s) / 2 = $%s" % (money(oh), money(ol), num(raw))
+        elif stop_rule == "or_high":
+            raw, label = oh, "opening-range high"
         else:
             raw, label = ol, "opening-range low"
     elif stop_rule == "price":
         raw, label = stop_param, "your price"
     elif stop_rule == "pct":
-        raw = e * (1 - stop_param / 100)
-        label = "%s%% under the entry" % num(stop_param)
-        detail = "%s x (1 - %s%%) = $%s" % (money(e), num(stop_param), num(raw))
+        raw = e * (1 - sgn * stop_param / 100)
+        label = "%s%% %s the entry" % (num(stop_param), under)
+        detail = "%s x (1 %s %s%%) = $%s" % (money(e), "+" if short else "-", num(stop_param), num(raw))
     elif stop_rule == "atr":
         if atr is None:
             raise PlanError("an atr stop needs the session's bars")
         a = D(round(atr, 6))
-        raw = e - stop_param * a
-        label = "%s x ATR(%d) under the entry" % (num(stop_param), atr_bars)
+        raw = e - sgn * stop_param * a
+        label = "%s x ATR(%d) %s the entry" % (num(stop_param), atr_bars, under)
         detail = "ATR $%s over the %d bars to the entry%s" % (
             num(a.quantize(Decimal("0.0001"))), atr_bars, " (fewer than 14 so far)" if atr_bars < ATR_BARS else "")
     else:
         raise PlanError("unknown stop rule %r" % stop_rule)
-    stop = floor_cents(raw)
+    stop = to_tick(raw, tick, ROUND_CEILING if short else ROUND_FLOOR)
     if stop != D(raw):
-        detail = (detail + ", rounded down" if detail else "$%s rounded down" % num(raw))
-    if stop >= e:
-        raise PlanError("the stop %s (%s) is at or above the entry %s: a long's stop goes under the entry"
-                        % (money(stop), label, money(e)))
+        way = "rounded %s%s" % ("up" if short else "down", "" if tick == CENT else " to the %s tick" % num(tick))
+        detail = (detail + ", " + way if detail else "$%s %s" % (num(raw), way))
+    if (stop <= e) if short else (stop >= e):
+        raise PlanError("the stop %s (%s) is at or %s the entry %s: a %s's stop goes %s the entry"
+                        % (money(stop), label, "below" if short else "above", money(e),
+                           "short" if short else "long", under))
     if stop <= 0:
         raise PlanError("the stop works out to %s: pick a stop above $0" % money(stop))
-    risk = e - stop
+    risk = (e - stop) * sgn
     floor_risk = e * MIN_RISK_PCT / 100
     if risk < floor_risk:
-        raise PlanError("the stop is %s under the entry, less than 0.05%% of the price (%s on %s): too tight to "
+        raise PlanError("the stop is %s %s the entry, less than 0.05%% of the price (%s on %s): too tight to "
                         "survive the spread, normal wiggle would stop you out. Widen it."
-                        % (money(risk), money(floor_risk.quantize(CENT, rounding=ROUND_HALF_UP)), money(e)))
+                        % (money(risk), under, money(floor_risk.quantize(CENT, rounding=ROUND_HALF_UP)), money(e)))
     if target_rule == "r":
-        target = cents(e + target_param * risk)
+        target = to_tick(e + sgn * target_param * risk, tick)
         t_label = r_label(target_param)
     else:
-        target = cents(target_param)
+        target = to_tick(target_param, tick)
         t_label = None
-    if target <= e:
-        raise PlanError("the target %s is at or below the entry %s: a long's target goes above it"
-                        % (money(target), money(e)))
-    rr = ((target - e) / risk).quantize(CENT, rounding=ROUND_HALF_UP)
+    if (target >= e) if short else (target <= e):
+        raise PlanError("the target %s is at or %s the entry %s: a %s's target goes %s it"
+                        % (money(target), "above" if short else "below", money(e),
+                           "short" if short else "long", "under" if short else "above"))
+    rr = ((target - e) * sgn / risk).quantize(CENT, rounding=ROUND_HALF_UP)
     if t_label is None:
         t_label = "your price (%sR)" % ratio(rr)
     return {"entry": e, "stop": stop, "stop_label": label, "stop_detail": detail, "target": target,
@@ -502,11 +554,21 @@ def read_config(path):
     return cfg
 
 
-def resolve_flat_by(day, explicit, cfg, entry_time):
-    """(HH:MM, note). The config's flat-by moves up with a 1:00 p.m. early close."""
+def resolve_flat_by(day, explicit, cfg, entry_time, spec=None):
+    """(HH:MM, note). The config's flat-by moves up with a 1:00 p.m. early close.
+    A future's default is 5 minutes before its own close (gold 13:25): a stock config's 15:55 does not fit."""
+    if spec and not explicit:
+        s = session(day, spec) if day else None
+        close = s[1] if s else spec["close"]
+        t = (datetime.datetime.combine(datetime.date(2000, 1, 3), close) - datetime.timedelta(minutes=5)).time()
+        if entry_time and entry_time >= t:
+            raise PlanError("the entry at %s is at or after the flat-by %s (5 minutes before the %s close)"
+                            % (ampm(entry_time), hm(t), spec["name"]))
+        return hm(t), ("5 minutes before the %s close%s" % (
+            spec["name"], " (1:00 p.m. early close)" if s and s[1] != spec["close"] else ""))
     t = parse_hhmm(explicit or cfg.get("flat_by") or DEFAULTS["flat_by"], "--flat-by" if explicit else "flat_by")
     note = ""
-    s = session(day) if day else None
+    s = session(day, spec) if day else None
     if s:
         close_dt = datetime.datetime.combine(day, s[1])
         at = datetime.datetime.combine(day, t)
@@ -528,26 +590,26 @@ def gather(a):
     """The entry facts, from trader/entry.json or the flags."""
     if a.symbol and a.from_path:
         raise PlanError("use --from or --symbol, not both")
-    if a.side in ("sell", "short"):
-        raise PlanError("v2 plans longs only: no stops above a short entry. Plan a buy instead.")
     if a.symbol:
         if a.entry is None:
             raise PlanError("--symbol needs --entry PRICE")
         if (a.or_high is None) != (a.or_low is None):
             raise PlanError("give both --or-high and --or-low, or neither")
-        info = {"symbol": a.symbol.upper(), "entry": a.entry, "setup": a.setup or ("orb" if a.or_high is not None else "level"),
+        info = {"symbol": a.symbol.upper(), "side": a.side, "entry": a.entry, "setup": a.setup or ("orb" if a.or_high is not None else "level"),
                 "date": a.date, "entry_time": a.time, "entry_bar": a.entry_bar, "interval": a.interval or "5m",
                 "or_high": a.or_high, "or_low": a.or_low, "or_minutes": a.or_minutes, "source": "flags"}
     else:
         path = a.from_path or "trader/entry.json"
         doc = read_json(path, "entry (run /trader-entry first, or give --symbol and --entry)")
-        if str(doc.get("side") or "buy").lower() not in ("buy", "long"):
-            raise PlanError("%s is a %s: v2 plans longs only" % (path, doc.get("side")))
+        side = str(doc.get("side") or "buy").lower()
+        if side not in ("buy", "long", "sell", "short"):
+            raise PlanError("%s has side %r: buy or sell" % (path, doc.get("side")))
         if doc.get("status") != "triggered" and a.entry is None:
             raise PlanError("%s says %s is %s, not triggered: plan once it triggers, or give --entry PRICE to plan ahead"
                             % (path, doc.get("symbol"), doc.get("status") or "unknown"))
         orr = doc.get("opening_range") or {}
-        info = {"symbol": str(doc.get("symbol") or "").upper(), "entry": a.entry if a.entry is not None else doc.get("price"),
+        info = {"symbol": str(doc.get("symbol") or "").upper(),
+                "side": a.side if a.side not in (None, "buy") else side, "entry": a.entry if a.entry is not None else doc.get("price"),
                 "setup": a.setup or doc.get("setup") or "orb", "date": a.date or doc.get("date"),
                 "entry_time": a.time or (doc.get("time") if a.entry is None else None),
                 "entry_bar": a.entry_bar if a.entry_bar is not None else (doc.get("bar_index") if a.entry is None else None),
@@ -559,6 +621,7 @@ def gather(a):
             raise PlanError("%s has no symbol or price" % path)
     if info["interval"] not in INTERVALS:
         raise PlanError("interval is 5m or 1m")
+    info["side"] = "sell" if str(info["side"] or "buy").lower() in ("sell", "short") else "buy"
     return info
 
 
@@ -566,6 +629,9 @@ def build_plan(a, now_utc):
     info = gather(a)
     cfg = read_config(a.config)
     stop_text = a.stop
+    spec = future(info["symbol"])
+    if spec:
+        info["symbol"] = spec["symbol"]
     if not stop_text:
         if info["setup"] != "orb":
             raise PlanError("a %s setup has no opening-range stop to default to: give --stop price:X, pct:X or atr:K"
@@ -590,14 +656,18 @@ def build_plan(a, now_utc):
             raise PlanError("an atr stop needs at least 3 closed %s bars of %s on %s by the entry; found %d"
                             % (info["interval"], info["symbol"], day, len(bars)))
         atr, atr_n = atr_of(bars)
+    if (stop_rule, info["side"]) in (("or_low", "sell"), ("or_high", "buy")):
+        raise PlanError("an %s stop is on the wrong side for a %s: use %s or or-mid"
+                        % (stop_rule.replace("_", "-"), "short" if info["side"] == "sell" else "long",
+                           "or-high" if info["side"] == "sell" else "or-low"))
     c = compute(info["entry"], stop_rule, stop_param, target_rule, target_param, info["or_high"], info["or_low"],
-                atr, atr_n)
-    flat_by, flat_note = resolve_flat_by(day, a.flat_by, cfg, entry_time)
+                atr, atr_n, info["side"], spec["tick"] if spec else CENT)
+    flat_by, flat_note = resolve_flat_by(day, a.flat_by, cfg, entry_time, spec)
     orr = None
     if info["or_high"] is not None and info["or_low"] is not None:
         orr = {"high": float(cents(info["or_high"])), "low": float(cents(info["or_low"])),
                "minutes": int(info["or_minutes"] or 15)}
-    plan = {"created_by": "trader-exit", "symbol": info["symbol"], "side": "buy", "date": day.isoformat(),
+    plan = {"created_by": "trader-exit", "symbol": info["symbol"], "side": info["side"], "date": day.isoformat(),
             "setup": info["setup"], "entry": float(c["entry"]),
             "entry_time": ampm(entry_time) if entry_time else None,
             "entry_bar": info["entry_bar"], "interval": info["interval"], "opening_range": orr,
@@ -605,11 +675,18 @@ def build_plan(a, now_utc):
             "target": float(c["target"]), "target_r": float(c["target_r"]), "target_label": c["target_label"],
             "risk_per_share": float(c["risk"]), "reward_risk": float(c["reward_risk"]), "flat_by": flat_by,
             "stop_detail": c["stop_detail"], "created_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"), "note": NOTE}
+    if spec:
+        ticks = int(c["risk"] / spec["tick"])
+        plan["future"] = {"root": spec["root"], "name": spec["name"], "tick": float(spec["tick"]),
+                          "point_value": float(spec["point_value"]), "close": hm(spec["close"])}
+        plan["risk_ticks"] = ticks
+        plan["risk_per_contract"] = float((c["risk"] * spec["point_value"]).quantize(CENT))
+        plan["reward_per_contract"] = float((c["risk"] * c["reward_risk"] * spec["point_value"]).quantize(CENT))
     if atr is not None:
         plan["atr"] = round(atr, 4)
         plan["atr_bars"] = atr_n
     warnings = []
-    if flat_note:
+    if flat_note and not spec:
         warnings.append("Flat-by %s: %s." % (flat_by, flat_note))
     mrr = cfg.get("min_reward_risk")
     try:
@@ -635,15 +712,27 @@ def describe(plan):
         when = " at %s" % plan["entry_time"]
         if plan.get("entry_bar") is not None:
             when += " (bar %d)" % plan["entry_bar"]
-    out = ["Exit plan: %s long, %s, %s on %s bars" % (
-        plan["symbol"], day.strftime("%a %Y-%m-%d"), setup, "5-minute" if plan["interval"] == "5m" else "1-minute")]
+    fut = plan.get("future")
+    out = ["Exit plan: %s %s, %s, %s on %s bars" % (
+        plan["symbol"] + (" (%s)" % fut["name"] if fut else ""),
+        "short" if plan.get("side") == "sell" else "long", day.strftime("%a %Y-%m-%d"), setup, "5-minute" if plan["interval"] == "5m" else "1-minute")]
     out.append("  Entry         %s%s" % (money(plan["entry"]), when))
     out.append("  Stop          %s  %s%s" % (money(plan["stop"]), plan["stop_label"],
                                              (": " + plan["stop_detail"]) if plan.get("stop_detail") else ""))
     out.append("  Target        %s  %s" % (money(plan["target"]), plan["target_label"]))
-    out.append("  Risk a share  %s (%s%% of the entry)" % (money(plan["risk_per_share"]), pct))
+    if fut:
+        out.append("  Risk          %s points = %d ticks = %s a contract (%s%% of the entry)" % (
+            num(risk), plan["risk_ticks"], money(plan["risk_per_contract"]), pct))
+        out.append("  Reward        %s a contract at the target" % money(plan["reward_per_contract"]))
+    else:
+        out.append("  Risk a share  %s (%s%% of the entry)" % (money(plan["risk_per_share"]), pct))
     out.append("  Reward:risk   %s" % ratio(plan["reward_risk"]))
     out.append("  Flat by       %s ET, win or lose: no overnight hold" % plan["flat_by"])
+    if fut:
+        out.append("Futures: trader-budget, trader-risk and trader-broker size and send shares, not contracts. "
+                   "Size this by hand: contracts = your max loss / %s." % money(plan["risk_per_contract"]))
+    elif plan.get("side") == "sell":
+        out.append("Short: trader-budget sizes buys only and trader-risk blocks short sales by default.")
     out.append("Set before the entry. If price hits the stop, you are out; never move it further away.")
     out.append(NOTE)
     return out
@@ -668,7 +757,10 @@ def cmd_plan(a):
         print("Note: " + w)
     if a.write:
         print("Wrote %s." % a.write)
-    print("Next: /trader-timemachine replays it, then /trader-budget sizes it to your max loss. Nothing was placed.")
+    if plan.get("future") or plan["side"] == "sell":
+        print("Next: size it by hand (see above). Nothing was placed.")
+    else:
+        print("Next: /trader-timemachine replays it, then /trader-budget sizes it to your max loss. Nothing was placed.")
     return 0
 
 
@@ -706,7 +798,7 @@ def main(argv=None):
     p.add_argument("--time", help="entry time, e.g. 10:15 AM")
     p.add_argument("--entry-bar", type=int)
     p.add_argument("--interval", choices=["5m", "1m"])
-    p.add_argument("--side", default="buy", choices=["buy", "long", "sell", "short"], help="v2: buy only")
+    p.add_argument("--side", default="buy", choices=["buy", "long", "sell", "short"], help="buy (default) or sell / short")
     p.add_argument("--stop", help="or-mid (orb default), or-low, price:X, pct:X, atr:K")
     p.add_argument("--target", help="2R (default), 1R, 1.5R, price:X")
     p.add_argument("--flat-by", help="HH:MM New York (default: config flat_by, 15:55)")

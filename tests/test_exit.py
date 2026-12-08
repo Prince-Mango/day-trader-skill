@@ -219,13 +219,15 @@ class Cli(unittest.TestCase):
         self.assertIn("level setup has no opening-range stop", err)
         self.assertEqual(self.plan("--stop", "pct:1")[0], 0)
 
-        code, _, err = self.plan("--side", "sell")
-        self.assertIn("v2 plans longs only", err)
+        code, text, _ = self.plan("--side", "sell", "--stop", "pct:1", "--json")     # a short: stop over the entry
+        self.assertEqual(code, 0)
+        p = json.loads(text)
+        self.assertEqual((p["side"], p["stop"], p["target"]), ("sell", 367.83, 356.88))
         self.write(os.path.join("trader", "entry.json"), dict(REEL_ENTRY, side="sell"))
-        code, _, err = self.plan()
-        self.assertIn("longs only", err)
         code, _, err = self.plan("--stop", "price:364.10")
-        self.assertIn("longs only", err)
+        self.assertIn("a short's stop goes over the entry", err)
+        code, _, err = self.plan("--stop", "or-low")
+        self.assertIn("wrong side for a short", err)
         os.remove(os.path.join("trader", "entry.json"))
         code, _, err = self.plan()
         self.assertIn("no entry", err)
@@ -270,6 +272,60 @@ class Cli(unittest.TestCase):
         self.assertIn("No plan", text)
 
 
+class ShortsAndFutures(unittest.TestCase):
+    def test_short_math_mirrors_the_long(self):
+        p = exitp.compute(354.00, "or_mid", None, "r", Decimal(2), 362.18, 354.47, side="sell")
+        self.assertEqual(p["stop"], Decimal("358.33"))               # ceil(358.325): away from the entry
+        self.assertEqual((p["risk"], p["target"]), (Decimal("4.33"), Decimal("345.34")))
+        p = exitp.compute(354.00, "or_high", None, "r", Decimal(1), 362.18, 354.47, side="sell")
+        self.assertEqual(p["stop"], Decimal("362.18"))
+        with self.assertRaises(exitp.PlanError):
+            exitp.compute(354.00, "price", Decimal("353"), "r", Decimal(2), side="sell")
+        with self.assertRaises(exitp.PlanError):
+            exitp.compute(354.00, "price", Decimal("356"), "price", Decimal("355"), side="sell")
+
+    def test_futures_round_to_the_tick(self):
+        mgc = exitp.future("MGC=F")
+        p = exitp.compute(3796.50, "or_mid", None, "r", Decimal(2), 3794.20, 3781.30, tick=mgc["tick"])
+        self.assertEqual(p["stop"], Decimal("3787.70"))              # 3787.75 is not a gold price
+        self.assertEqual((p["risk"], p["target"]), (Decimal("8.80"), Decimal("3814.10")))
+        mnq = exitp.future("/MNQ")
+        p = exitp.compute(26770.75, "or_mid", None, "r", Decimal(2), 26728.75, 26544.25, side="buy", tick=mnq["tick"])
+        self.assertEqual(p["stop"], Decimal("26636.50"))             # floor(26636.5) on the 0.25 grid
+        p = exitp.compute(26500.00, "or_mid", None, "r", Decimal(2), 26728.75, 26544.25, side="sell", tick=mnq["tick"])
+        self.assertEqual(p["stop"], Decimal("26636.50"))
+        self.assertEqual(p["target"], Decimal("26227.00"))
+        self.assertIsNone(exitp.future("MGC"))                       # the ETF
+
+    def test_futures_plan_end_to_end(self):
+        d = tempfile.mkdtemp()
+        try:
+            path = os.path.join(d, "entry.json")
+            with open(path, "w") as fh:
+                json.dump(dict(REEL_ENTRY, symbol="MGC=F", date="2026-12-08", time="8:55 AM", price=3796.5,
+                               bar_index=6, opening_range={"high": 3794.2, "low": 3781.3, "minutes": 15}), fh)
+            code, text, _ = run(exitp, ["plan", "--from", path, "--now", "2026-12-08 08:56", "--json",
+                                        "--config", os.path.join(d, "none.json")])
+            self.assertEqual(code, 0)
+            p = json.loads(text)
+            self.assertEqual((p["stop"], p["target"], p["flat_by"]), (3787.7, 3814.1, "13:25"))
+            self.assertEqual((p["risk_ticks"], p["risk_per_contract"], p["reward_per_contract"]), (88, 88.0, 176.0))
+            code, text, _ = run(exitp, ["plan", "--from", path, "--now", "2026-12-08 08:56",
+                                        "--config", os.path.join(d, "none.json")])
+            self.assertIn("8.8 points = 88 ticks = $88.00 a contract", text)
+            self.assertIn("Size this by hand", text)
+            code, text, _ = run(exitp, ["plan", "--from", path, "--now", "2026-12-08 08:56", "--side", "sell",
+                                        "--entry", "3780", "--stop", "or-high", "--json",
+                                        "--config", os.path.join(d, "none.json")])
+            p = json.loads(text)
+            self.assertEqual((p["side"], p["stop"], p["target"], p["risk_per_contract"]), ("sell", 3794.2, 3751.6, 142.0))
+            code, text, _ = run(exitp, ["plan", "--from", path, "--now", "2026-12-08 08:56",
+                                        "--config", os.path.join(d, "none.json")])
+            self.assertNotIn("/trader-budget sizes it", text)
+        finally:
+            shutil.rmtree(d)
+
+
 class SkillDoc(unittest.TestCase):
     def test_skill_md(self):
         with open(os.path.join(ROOT, "trader-exit", "SKILL.md"), encoding="utf-8") as fh:
@@ -280,7 +336,7 @@ class SkillDoc(unittest.TestCase):
         self.assertGreater(len(text.splitlines()), 60)
         self.assertEqual(text[text.index("## Safety"):], risk[risk.index("## Safety"):])
         low = " ".join(text.lower().split())
-        for must in ("before the entry", "a stop is a plan, not a guarantee", "day trading loses most people money", "/trader-timemachine", "/trader-budget", "longs only", "$358.32", "$370.04", "$5.86", "375.90", "too tight to survive the spread"):
+        for must in ("before the entry", "a stop is a plan, not a guarantee", "day trading loses most people money", "/trader-timemachine", "/trader-budget", "--side sell", "risk_per_contract", "$358.32", "$370.04", "$5.86", "375.90", "too tight to survive the spread"):
             self.assertIn(must, low)
         for never in ("\u2014", "tick " + "by tick", "real " + "time", "pro" + "fit"):
             self.assertNotIn(never, low)

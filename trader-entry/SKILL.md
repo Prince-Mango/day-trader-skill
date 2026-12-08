@@ -12,7 +12,7 @@ description: >-
   TSLA", "has it broken out", "did it break the opening range", "entry
   signal", "time my entry", "check my watchlist", or after /trader-scanner
   and /trader-news, before /trader-exit.
-argument-hint: "[TICKER] [--setup orb|level] [--interval 5m|1m]"
+argument-hint: "[TICKER] [--setup orb|level] [--interval 5m|1m] [--source yahoo|ninjatrader]"
 ---
 
 # trader-entry
@@ -67,11 +67,78 @@ day bar by bar without waiting.
 - **Volume, if you want it.** `--min-volume-x 1.5` also needs the trigger
   bar's volume at 1.5 times the range bars' average. The 9:30 bar holds the
   opening auction, so 1.0 is already strict.
+- **Don't chase.** `--max-chase 0.5` turns a trigger bar that closes more than
+  0.5% above the level into **extended**: reported, not an entry. `check`
+  exits 1, `watch` stops without writing `trader/entry.json`, and
+  `/trader-exit` refuses it. Off unless you pass it.
+- **Gapped over.** A level setup whose first bar opens above the level is
+  flagged "GAPPED OVER": there was no breakout from below. Your call.
 - **Time limits.** No entries before 9:45 or after 15:30 (config). On a 1:00
   p.m. early close the cutoff moves up with the close, to 12:30.
 - **What it says.** Waiting (and how far the last close is from the level),
-  triggered, expired, or no data. Before 9:30: not open yet. Before 9:45: the
+  triggered, extended, expired, or no data. Before 9:30: not open yet. Before 9:45: the
   range is still forming. Weekends and NYSE holidays: the market is closed.
+
+## Futures (MNQ, MGC and friends)
+
+Write a future with a slash or `=F`: `/MNQ` or `MNQ=F` (Yahoo's front month). A bare
+`MGC` is Vanguard's ETF and a bare `ES` or `CL` is a stock, so those stay stocks
+(the output says how to ask for the future).
+
+| root | product | day session (New York) | tick | $ a point |
+| --- | --- | --- | --- | --- |
+| MNQ / NQ | Nasdaq-100 | 9:30-16:00 | 0.25 | 2 / 20 |
+| MES / ES | S&P 500 | 9:30-16:00 | 0.25 | 5 / 50 |
+| M2K / RTY | Russell 2000 | 9:30-16:00 | 0.10 | 5 / 50 |
+| MYM / YM | Dow | 9:30-16:00 | 1 | 0.5 / 5 |
+| MGC / GC | Gold | 8:20-13:30 | 0.10 | 10 / 100 |
+| MCL / CL | Crude oil | 9:00-14:30 | 0.01 | 100 / 1000 |
+
+- The opening range starts at that product's day-session open, so gold's is
+  8:20-8:35. Overnight Globex bars are ignored.
+- The entry window is the range's end to 30 minutes before the session close.
+  A stock config's 9:45 / 15:30 does not apply to futures.
+- A trigger also says how many ticks it closed over the level and what that is
+  in dollars per contract.
+- Holidays follow the NYSE list; CME often runs a shortened session on those
+  days instead. Check cmegroup.com.
+- **Only this skill knows futures.** `/trader-exit`, `/trader-budget`,
+  `/trader-risk` and `/trader-broker` still think in shares, cents and the
+  stock close: their stop is not rounded to the tick, their risk is per share,
+  not per contract, and their flat-by time is 15:55. Plan futures exits by hand
+  for now.
+
+## Live futures from NinjaTrader 8
+
+Yahoo's `MNQ=F` is free but can lag. With NinjaTrader 8 running on the same
+PC, `--source ninjatrader` reads the bars from it instead: your own data
+connection, live.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/entry.py" check /MNQ --source ninjatrader
+python3 "${CLAUDE_SKILL_DIR}/entry.py" watch /MGC --source ninjatrader --until 13:00
+python3 "${CLAUDE_SKILL_DIR}/entry.py" check /MNQ --source ninjatrader --contract 03-27
+```
+
+- It talks to the **MCP Bridge (Read-Only)** NinjaScript add-on
+  (`Documents/NinjaTrader 8/bin/Custom/AddOns/McpBridgeReadOnly.cs`) on
+  `http://localhost:7890` (`NT_BRIDGE_URL` to change it). The bridge answers GET
+  only, on localhost only, and has no order endpoints. If it is not answering:
+  start NinjaTrader, connect your data feed, and check the add-on compiled
+  (NinjaScript Editor, F5).
+- The contract is the front month by CME's usual roll (index futures roll 8
+  days before the third-Friday expiry, gold on the 25th of the month before,
+  crude on the 15th). If your chart is on another contract, pass
+  `--contract MM-YY`. The output names the contract it used.
+- The bridge stamps bars at their close in NinjaTrader's time zone, which is
+  read as this PC's time zone. If you changed NinjaTrader's time zone
+  (Tools > Options > General), set it back to match the PC.
+- A bar counts once it is closed and NinjaTrader's last trade is past its
+  close (or a minute has gone by). The header says "no live quote" if the
+  instrument has no last trade: the data connection is down or not subscribed.
+- `"price_source": "ninjatrader"` in `trader/config.json` makes it the default.
+  Stocks always stay on Yahoo.
+- `trader/entry.json` records `"source": "ninjatrader"` and the contract.
 
 ## Steps
 

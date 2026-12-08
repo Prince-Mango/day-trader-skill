@@ -319,6 +319,10 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     side = str(plan.get("side") or "buy").strip().lower()
     if side != "buy":
         raise SizeError("this pack sizes long (buy) day trades only; the plan says %r" % side)
+    if plan.get("future") or sym.endswith("=F") or sym.startswith("/"):
+        # its risk_per_share is in points: sizing it as shares would understate the loss by the point value
+        raise SizeError("%s is a future: this sizes shares, not contracts. Size it by hand: contracts = your max "
+                        "loss / the plan's risk_per_contract" % sym)
     if today and plan.get("date") and str(plan["date"]) != today:
         raise SizeError("the plan is for %s and today is %s in New York: make a new plan with trader-exit"
                         % (plan["date"], today))

@@ -4,15 +4,16 @@ description: >-
   Exit Planner. Sets your stop and your target before you enter, so you know
   when to get out. Reads the entry from trader-entry (or a price you give),
   puts the stop at the opening-range midpoint by default (or the range low,
-  your price, a percent, or a multiple of the ATR), rounds it down to the
-  cent, and sets the target at 2R (or 1R, or your price). Refuses a stop at or
-  above the entry, a target at or below it, or a stop too tight to survive the
-  spread, and says why. Writes trader/plan.json for the Time Machine, the
-  Budget Manager and Price Alerts. Long side only. Use when the user says
+  your price, a percent, or a multiple of the ATR), rounds it away from the
+  entry to the tick, and sets the target at 2R (or 1R, or your price). Longs
+  and shorts, stocks and futures (/MNQ, /MGC: ticks, dollars a contract, each
+  product's close). Refuses a stop or target on the wrong side, or a stop too
+  tight to survive the spread, and says why. Writes trader/plan.json for the
+  Time Machine, the Budget Manager and Price Alerts. Use when the user says
   "where's my stop", "set my stop and target", "plan the exit", "when do I get
   out", "stop loss", "what's my R", "risk reward", or right after
   /trader-entry triggers, before /trader-timemachine.
-argument-hint: "[--stop or-mid|or-low|price:X|pct:X|atr:K] [--target 2R|1R|price:X]"
+argument-hint: "[--stop or-mid|or-low|or-high|price:X|pct:X|atr:K] [--target 2R|1R|price:X] [--side buy|sell]"
 ---
 
 # trader-exit
@@ -59,13 +60,27 @@ level`, `--offline FILE` (a saved Yahoo chart JSON for an ATR stop).
 
 A level setup has no opening range to lean on, so it needs a stop you name.
 
-- **Rounding.** The stop rounds AWAY from the entry to the cent (down, for a
-  long). Risk = entry minus stop. Target = entry + R x risk, rounded half up
-  to the cent. `2R` by default; `1R`, `1.5R` or `price:X` also work.
-- **Refused, with the reason.** A stop at or above the entry. A target at or
-  below it. A risk under 0.05% of the price: too tight to survive the
-  spread, normal wiggle would stop you out. An entry.json that has not
-  triggered (unless you give `--entry`). A short: v2 plans longs only.
+- **Rounding.** The stop rounds AWAY from the entry to the tick (down for a
+  long, up for a short). Risk is the distance from entry to stop. Target = R
+  x risk past the entry, rounded half up to the tick. `2R` by default; `1R`,
+  `1.5R` or `price:X` also work.
+- **Refused, with the reason.** A stop on the wrong side of the entry (under
+  it for a long, over it for a short). A target on the wrong side. A risk
+  under 0.05% of the price: too tight to survive the spread, normal wiggle
+  would stop you out. An entry.json that has not triggered (unless you give
+  `--entry`).
+- **Shorts.** `--side sell` (or an entry.json with `"side": "sell"`) plans a
+  short: stop over the entry, target under it. `or-high` is a short's range
+  stop, `or-low` a long's. trader-budget sizes longs only and trader-risk
+  blocks short sales by default, so a short is sized by hand.
+- **Futures.** `/MNQ`, `MNQ=F`, `/MGC` ... (the same list as trader-entry:
+  MNQ NQ MES ES M2K RTY MYM YM MGC GC MCL CL). Prices round to the tick (0.25
+  for the index futures, 0.10 gold, 0.01 crude, 1 the Dow). The plan shows
+  the risk in points, ticks and dollars a contract, and writes
+  `risk_per_contract`. The flat-by is 5 minutes before that product's close
+  (gold 13:25, crude 14:25, index 15:55); a stock config's `flat_by` does not
+  apply. trader-budget refuses a futures plan rather than size it as shares:
+  contracts = your max loss / risk_per_contract, by hand.
 - **Flat by.** 15:55 by default (or `flat_by` in the config). Out by then,
   win or lose, no overnight hold. On a 1:00 p.m. early close it moves up to
   12:55. An entry at or after the flat-by time is refused.
@@ -113,7 +128,8 @@ sizes it: a $50 max loss per trade buys floor(50 / 5.86) = 8 shares.
   never prints a P&L or a return.
 - Nothing here promises winning trades or money. A 1R target is not a
   prediction that the price gets there.
-- Long side only. v2 plans longs only.
+- Longs and shorts. The rest of the pack (budget, risk, broker) still sizes
+  and sends longs in shares only.
 
 ## What it never does
 
