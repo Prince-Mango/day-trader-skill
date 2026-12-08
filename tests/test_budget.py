@@ -209,6 +209,8 @@ class PlanRules(unittest.TestCase):
                         (plan(target=360.0), "already happened"),
                         (plan(target=None), "positive target"),
                         (plan(side="sell"), "long (buy) day trades only"),
+                        (plan(symbol="MGC=F", future={"root": "MGC"}), "sizes shares, not contracts"),
+                        (plan(symbol="/MNQ"), "sizes shares, not contracts"),
                         (plan(symbol=""), "no symbol")):
             with self.assertRaises(size.SizeError) as e:
                 size.size_trade(p, cfg(), today=TODAY)
